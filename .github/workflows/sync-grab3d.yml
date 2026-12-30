@@ -8,6 +8,17 @@ on:
         required: false
         default: "50"
         type: string
+      runner:
+        description: "Runner label to execute on"
+        required: false
+        default: "ubuntu-24.04"
+        type: choice
+        options:
+          - ubuntu-24.04
+          - ubuntu-22.04
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - self-hosted
       refresh_meta:
         description: "Re-upload meta/models.json and meta/kits.json even if present"
         required: false
@@ -25,7 +36,7 @@ concurrency:
 
 jobs:
   sync:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -35,7 +46,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install --quiet "huggingface_hub>=0.25.0"
+        run: pip install --quiet -r requirements.txt
 
       - name: Verify required secret
         env:
@@ -52,5 +63,6 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_REPO: ${{ vars.HF_REPO || 'Mitra123456/grab3d-archive' }}
           BATCH_SIZE: ${{ inputs.batch_size || '50' }}
+          COMMIT_CHUNK_SIZE: "25"
           REFRESH_META: ${{ inputs.refresh_meta || 'false' }}
         run: python sync_grab3d.py
