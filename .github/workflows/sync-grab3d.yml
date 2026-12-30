@@ -7,8 +7,21 @@ on:
         description: "Models to archive in this run"
         required: false
         default: "50"
+        type: string
+      refresh_meta:
+        description: "Re-upload meta/models.json and meta/kits.json even if present"
+        required: false
+        default: false
+        type: boolean
   schedule:
     - cron: "0 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: grab3d-sync
+  cancel-in-progress: false
 
 jobs:
   sync:
@@ -22,11 +35,22 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install huggingface_hub
+        run: pip install --quiet "huggingface_hub>=0.25.0"
+
+      - name: Verify required secret
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::Missing HF_TOKEN repository secret. Add it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
 
       - name: Run Grab3D sync
         env:
+          PYTHONUNBUFFERED: "1"
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          HF_REPO: "Mitra123456/grab3d-archive"
-          BATCH_SIZE: ${{ github.event.inputs.batch_size || '50' }}
+          HF_REPO: ${{ vars.HF_REPO || 'Mitra123456/grab3d-archive' }}
+          BATCH_SIZE: ${{ inputs.batch_size || '50' }}
+          REFRESH_META: ${{ inputs.refresh_meta || 'false' }}
         run: python sync_grab3d.py
