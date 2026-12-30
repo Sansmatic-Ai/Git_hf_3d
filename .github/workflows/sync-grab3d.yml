@@ -1,0 +1,32 @@
+name: Sync Grab3D to Hugging Face
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_size:
+        description: "Models to archive in this run"
+        required: false
+        default: "50"
+  schedule:
+    - cron: "0 */6 * * *"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install huggingface_hub
+
+      - name: Run Grab3D sync
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: "Mitra123456/grab3d-archive"
+          BATCH_SIZE: ${{ github.event.inputs.batch_size || '50' }}
+        run: python sync_grab3d.py
