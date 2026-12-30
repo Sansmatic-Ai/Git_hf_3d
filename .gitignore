@@ -1,0 +1,6 @@
+# Local caches and temporary model downloads
+tmp_grab3d/
+*.part
+__pycache__/
+*.pyc
+.env
