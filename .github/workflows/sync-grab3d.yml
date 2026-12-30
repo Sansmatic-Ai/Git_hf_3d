@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       batch_size:
-        description: "Models per VM (20 VMs)"
+        description: "Models per chunk (20 chunks, one VM at a time)"
         required: false
         default: "200"
         type: string
@@ -24,8 +24,6 @@ on:
         required: false
         default: false
         type: boolean
-  schedule:
-    - cron: "0 */6 * * *"
 
 permissions:
   contents: read
@@ -40,7 +38,7 @@ jobs:
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      max-parallel: 20
+      max-parallel: 1
       matrix:
         shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     steps:

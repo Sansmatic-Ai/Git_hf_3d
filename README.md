@@ -14,7 +14,7 @@ Archives [Grab3D](https://grab3d.com/) CC0-1.0 3D models into a **private** Hugg
 3. Open **Actions → Sync Grab3D to Hugging Face → Run workflow**:
    - Start with `batch_size: 5` to verify end-to-end upload.
    - Choose `runner` (`ubuntu-24.04` default; switch to `ubuntu-22.04`, `ubuntu-latest`, `ubuntu-24.04-arm`, or `self-hosted` if a queue is backed up).
-   - Scheduled runs execute every 6 hours (`0 */6 * * *`) in batches of `50`.
+   - Runs are manual only and use one VM at a time, in 20 chunks. `batch_size` is per chunk; `200` covers everything.
 
 ## Option 2: Run Directly (Local / Google Colab / Kaggle)
 Use this anytime you want zero queue wait:
