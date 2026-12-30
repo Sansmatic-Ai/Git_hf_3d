@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       batch_size:
-        description: "Models to archive in this run"
+        description: "Models per VM (20 VMs)"
         required: false
-        default: "50"
+        default: "200"
         type: string
       runner:
         description: "Runner label to execute on"
@@ -37,7 +37,12 @@ concurrency:
 jobs:
   sync:
     runs-on: ${{ inputs.runner || 'ubuntu-24.04' }}
-    timeout-minutes: 45
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
     steps:
       - uses: actions/checkout@v4
 
@@ -62,7 +67,9 @@ jobs:
           PYTHONUNBUFFERED: "1"
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_REPO: ${{ vars.HF_REPO || 'Mitra123456/grab3d-archive' }}
-          BATCH_SIZE: ${{ inputs.batch_size || '50' }}
-          COMMIT_CHUNK_SIZE: "25"
+          BATCH_SIZE: ${{ inputs.batch_size || '200' }}
+          COMMIT_CHUNK_SIZE: "100"
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: "20"
           REFRESH_META: ${{ inputs.refresh_meta || 'false' }}
         run: python sync_grab3d.py

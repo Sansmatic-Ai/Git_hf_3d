@@ -1,5 +1,6 @@
 import json
 import os
+import random
 import shutil
 import sys
 import time
@@ -168,7 +169,7 @@ def commit_operations_with_retry(
     repo_id: str,
     operations: list[CommitOperationAdd],
     commit_message: str,
-    retries: int = 4,
+    retries: int = 8,
 ) -> None:
     for attempt in range(1, retries + 1):
         try:
@@ -181,9 +182,9 @@ def commit_operations_with_retry(
             return
         except HfHubHTTPError as e:
             status = getattr(getattr(e, "response", None), "status_code", None)
-            if status not in (429, 500, 502, 503, 504) or attempt == retries:
+            if status not in (409, 412, 429, 500, 502, 503, 504) or attempt == retries:
                 raise
-            wait = min(60, 5 * (2 ** (attempt - 1)))
+            wait = min(300, 5 * (2 ** (attempt - 1))) + random.uniform(0, 15)
             print(f"HF HTTP {status} committing batch, retrying in {wait}s ({attempt}/{retries})...")
             time.sleep(wait)
 
@@ -218,6 +219,11 @@ def main() -> int:
     hf_repo = require_env("HF_REPO")
     batch_size = parse_positive_int("BATCH_SIZE", "50")
     commit_chunk_size = parse_positive_int("COMMIT_CHUNK_SIZE", "25")
+    shard_count = parse_positive_int("SHARD_COUNT", "1")
+    shard_index = int(os.environ.get("SHARD_INDEX", "0") or 0)
+    if not 0 <= shard_index < shard_count:
+        print("ERROR: SHARD_INDEX must be between 0 and SHARD_COUNT-1.", file=sys.stderr)
+        return 1
     refresh_meta = os.environ.get("REFRESH_META", "false").strip().lower() in ("1", "true", "yes")
 
     WORK_DIR.mkdir(parents=True, exist_ok=True)
@@ -245,7 +251,7 @@ def main() -> int:
         repo_path = f"meta/{name}"
         if refresh_meta or repo_path not in existing:
             meta_ops.append(CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(local)))
-    if meta_ops:
+    if meta_ops and shard_index == 0:
         print(f"Uploading {len(meta_ops)} index file(s) to meta/...")
         commit_operations_with_retry(api, hf_repo, meta_ops, "Update Grab3D meta indexes")
         for op in meta_ops:
@@ -257,6 +263,9 @@ def main() -> int:
     else:
         models = raw_index
     print(f"Loaded {len(models)} models from cached models.json. Target batch_size={batch_size}.")
+
+    models = models[shard_index::shard_count]
+    print(f"Shard {shard_index + 1}/{shard_count}: {len(models)} models.")
 
     uploaded_models = 0
     skipped_models = 0
