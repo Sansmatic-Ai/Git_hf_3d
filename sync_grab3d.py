@@ -1,11 +1,11 @@
 import json
 import os
-import random
 import shutil
 import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from huggingface_hub import CommitOperationAdd, HfApi, list_repo_files
@@ -45,18 +45,15 @@ def http_open_with_retry(url: str, timeout: int, retries: int = 3):
             return urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             last_err = e
-            # Retry rate limits and transient server errors only
             if e.code not in (429, 500, 502, 503, 504) or attempt == retries:
                 raise
             wait = min(30, 2 ** attempt)
-            print(f"  HTTP {e.code} for {url}, retrying in {wait}s ({attempt}/{retries})...")
             time.sleep(wait)
         except Exception as e:
             last_err = e
             if attempt == retries:
                 raise
             wait = min(30, 2 ** attempt)
-            print(f"  Network error for {url}: {e}, retrying in {wait}s ({attempt}/{retries})...")
             time.sleep(wait)
     raise last_err
 
@@ -82,16 +79,12 @@ def download(url: str, dest: Path, expected_bytes: int | None = None, timeout: i
             part.unlink(missing_ok=True)
             if e.code not in (429, 500, 502, 503, 504) or attempt == retries:
                 raise
-            wait = min(30, 2 ** attempt)
-            print(f"  HTTP {e.code} downloading {url}, retrying in {wait}s ({attempt}/{retries})...")
-            time.sleep(wait)
-        except Exception as e:
+            time.sleep(min(30, 2 ** attempt))
+        except Exception:
             part.unlink(missing_ok=True)
             if attempt == retries:
                 raise
-            wait = min(30, 2 ** attempt)
-            print(f"  Error downloading {url}: {e}, retrying in {wait}s ({attempt}/{retries})...")
-            time.sleep(wait)
+            time.sleep(min(30, 2 ** attempt))
     raise RuntimeError(f"Failed to download {url}")
 
 
@@ -111,7 +104,6 @@ def collect_expected_downloads(slug: str, model: dict) -> list[tuple[str, str, i
     """Return list of (hf_repo_path, download_url, expected_bytes) for one model."""
     items: list[tuple[str, str, int | None]] = []
 
-    # 1. Full GLB(s) from model["files"]
     full_glbs = [
         f for f in (model.get("files") or [])
         if str(f.get("format", "")).lower() == "glb"
@@ -122,7 +114,6 @@ def collect_expected_downloads(slug: str, model: dict) -> list[tuple[str, str, i
         fname = filename_from_entry(f)
         items.append((f"models/{slug}/{fname}", f["url"], f.get("bytes")))
 
-    # Fallback in case a future model puts a rigged GLB directly in model["files"]
     seen_urls = {url for _, url, _ in items}
     for f in (model.get("files") or []):
         fmt = str(f.get("format", "")).lower()
@@ -135,7 +126,6 @@ def collect_expected_downloads(slug: str, model: dict) -> list[tuple[str, str, i
             items.append((f"models/{slug}/rigged/{fname}", url, f.get("bytes")))
             seen_urls.add(url)
 
-    # 2. Rigged GLB(s) from top-level model["rigged"]["files"] (actual Grab3D v1 schema)
     rigged = model.get("rigged")
     if isinstance(rigged, dict):
         for f in (rigged.get("files") or []):
@@ -154,7 +144,6 @@ def collect_expected_downloads(slug: str, model: dict) -> list[tuple[str, str, i
         if rig_origin.get("licenseUrl"):
             items.append((f"models/{slug}/rigged/LICENSE.txt", rig_origin["licenseUrl"], None))
 
-    # 3. Base sidecars (prefer exact origin URLs, fall back to standard /dl/<slug>/ path)
     origin = model.get("origin") or {}
     manifest_url = origin.get("manifestUrl") or f"https://grab3d.com/dl/{slug}/manifest.json"
     license_url = origin.get("licenseUrl") or f"https://grab3d.com/dl/{slug}/LICENSE.txt"
@@ -164,12 +153,42 @@ def collect_expected_downloads(slug: str, model: dict) -> list[tuple[str, str, i
     return items
 
 
+def stage_one_model(task: tuple[str, dict, list[tuple[str, str, int | None]], set[str]]):
+    slug, detail, downloads, missing_paths = task
+    stage = WORK_DIR / slug
+    shutil.rmtree(stage, ignore_errors=True)
+    stage.mkdir(parents=True, exist_ok=True)
+    model_ops: list[CommitOperationAdd] = []
+    model_bytes = 0
+    meta_repo_path = f"models/{slug}/metadata.json"
+    try:
+        if meta_repo_path in missing_paths:
+            meta_local = stage / "metadata.json"
+            meta_local.write_text(json.dumps(detail, indent=2, ensure_ascii=False), encoding="utf-8")
+            model_ops.append(CommitOperationAdd(path_in_repo=meta_repo_path, path_or_fileobj=str(meta_local)))
+
+        for repo_path, url, expected_bytes in downloads:
+            if repo_path not in missing_paths:
+                continue
+            rel = repo_path.removeprefix(f"models/{slug}/")
+            local_file = stage / rel
+            size = download(url, local_file, expected_bytes=expected_bytes, timeout=180)
+            model_bytes += size
+            model_ops.append(CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(local_file)))
+
+        rigged_note = " (incl. rigged)" if isinstance(detail.get("rigged"), dict) else ""
+        return slug, stage, model_ops, model_bytes, rigged_note, None
+    except Exception as e:
+        shutil.rmtree(stage, ignore_errors=True)
+        return slug, None, [], 0, "", str(e)
+
+
 def commit_operations_with_retry(
     api: HfApi,
     repo_id: str,
     operations: list[CommitOperationAdd],
     commit_message: str,
-    retries: int = 8,
+    retries: int = 5,
 ) -> None:
     for attempt in range(1, retries + 1):
         try:
@@ -182,10 +201,10 @@ def commit_operations_with_retry(
             return
         except HfHubHTTPError as e:
             status = getattr(getattr(e, "response", None), "status_code", None)
-            if status not in (409, 412, 429, 500, 502, 503, 504) or attempt == retries:
+            if status not in (429, 500, 502, 503, 504) or attempt == retries:
                 raise
-            wait = min(300, 5 * (2 ** (attempt - 1))) + random.uniform(0, 15)
-            print(f"HF HTTP {status} committing batch, retrying in {wait}s ({attempt}/{retries})...")
+            wait = min(90, 5 * (2 ** (attempt - 1)))
+            print(f"HF HTTP {status} committing batch, retrying in {wait}s ({attempt}/{retries})...", flush=True)
             time.sleep(wait)
 
 
@@ -195,6 +214,7 @@ def flush_batch(
     pending_ops: list[CommitOperationAdd],
     pending_slugs: list[str],
     pending_dirs: list[Path],
+    pending_bytes: int,
     existing: set[str],
 ) -> None:
     if not pending_ops:
@@ -203,8 +223,18 @@ def flush_batch(
         msg = f"Archive {pending_slugs[0]}"
     else:
         msg = f"Archive {len(pending_slugs)} models ({pending_slugs[0]}..{pending_slugs[-1]})"
-    print(f"Committing {len(pending_ops)} files for {len(pending_slugs)} model(s) to {hf_repo}...")
+    t0 = time.time()
+    print(
+        f"Committing {len(pending_ops)} files for {len(pending_slugs)} model(s) "
+        f"({pending_bytes / (1024 * 1024):.1f} MB) to {hf_repo}...",
+        flush=True,
+    )
     commit_operations_with_retry(api, hf_repo, pending_ops, msg)
+    elapsed = max(0.1, time.time() - t0)
+    print(
+        f"  Committed in {elapsed:.1f}s ({(pending_bytes / (1024 * 1024)) / elapsed:.2f} MB/s).",
+        flush=True,
+    )
     for op in pending_ops:
         existing.add(op.path_in_repo)
     for d in pending_dirs:
@@ -215,154 +245,142 @@ def flush_batch(
 
 
 def main() -> int:
+    t_start = time.time()
     hf_token = require_env("HF_TOKEN")
     hf_repo = require_env("HF_REPO")
-    batch_size = parse_positive_int("BATCH_SIZE", "50")
-    commit_chunk_size = parse_positive_int("COMMIT_CHUNK_SIZE", "25")
-    shard_count = parse_positive_int("SHARD_COUNT", "1")
-    shard_index = int(os.environ.get("SHARD_INDEX", "0") or 0)
-    if not 0 <= shard_index < shard_count:
-        print("ERROR: SHARD_INDEX must be between 0 and SHARD_COUNT-1.", file=sys.stderr)
-        return 1
+    batch_size = parse_positive_int("BATCH_SIZE", "100")
+    commit_chunk_size = parse_positive_int("COMMIT_CHUNK_SIZE", "100")
+    commit_max_mb = parse_positive_int("COMMIT_MAX_MB", "750")
+    commit_max_bytes = commit_max_mb * 1024 * 1024
+    workers = parse_positive_int("WORKERS", "8")
     refresh_meta = os.environ.get("REFRESH_META", "false").strip().lower() in ("1", "true", "yes")
 
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     api = HfApi(token=hf_token)
 
-    print(f"Ensuring private dataset repo exists: {hf_repo}")
+    print(f"Ensuring private dataset repo exists: {hf_repo}", flush=True)
     api.create_repo(repo_id=hf_repo, repo_type="dataset", private=True, exist_ok=True)
 
-    print("Listing existing files in HF repo...")
+    print("Listing existing files in HF repo...", flush=True)
     existing = set(list_repo_files(repo_id=hf_repo, repo_type="dataset", token=hf_token))
-    print(f"Found {len(existing)} existing files in {hf_repo}.")
+    print(f"Found {len(existing)} existing files in {hf_repo}.", flush=True)
 
-    # Fetch models.json and kits.json once each to local cache
     models_path = WORK_DIR / "models.json"
     kits_path = WORK_DIR / "kits.json"
 
-    print("Fetching Grab3D models.json index...")
+    print("Fetching Grab3D models.json and kits.json...", flush=True)
     download(f"{API_BASE}/models.json", models_path, timeout=120)
-    print("Fetching Grab3D kits.json index...")
     download(f"{API_BASE}/kits.json", kits_path, timeout=60)
 
-    # Upload meta files if missing (or REFRESH_META=true)
     meta_ops: list[CommitOperationAdd] = []
     for name, local in (("models.json", models_path), ("kits.json", kits_path)):
         repo_path = f"meta/{name}"
         if refresh_meta or repo_path not in existing:
             meta_ops.append(CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(local)))
-    if meta_ops and shard_index == 0:
-        print(f"Uploading {len(meta_ops)} index file(s) to meta/...")
+    if meta_ops:
+        print(f"Uploading {len(meta_ops)} index file(s) to meta/...", flush=True)
         commit_operations_with_retry(api, hf_repo, meta_ops, "Update Grab3D meta indexes")
         for op in meta_ops:
             existing.add(op.path_in_repo)
 
     raw_index = json.loads(models_path.read_text(encoding="utf-8"))
-    if isinstance(raw_index, dict):
-        models = raw_index.get("models", raw_index.get("items", []))
-    else:
-        models = raw_index
-    print(f"Loaded {len(models)} models from cached models.json. Target batch_size={batch_size}.")
+    models = raw_index.get("models", raw_index.get("items", [])) if isinstance(raw_index, dict) else raw_index
+    print(
+        f"Loaded {len(models)} models. Target batch_size={batch_size}, workers={workers}, "
+        f"commit_chunk={commit_chunk_size} models / {commit_max_mb} MB.",
+        flush=True,
+    )
 
-    models = models[shard_index::shard_count]
-    print(f"Shard {shard_index + 1}/{shard_count}: {len(models)} models.")
-
-    uploaded_models = 0
     skipped_models = 0
     failed_slugs: list[str] = []
-    total_files_queued = 0
-    total_bytes_downloaded = 0
-
-    pending_ops: list[CommitOperationAdd] = []
-    pending_slugs: list[str] = []
-    pending_dirs: list[Path] = []
+    tasks: list[tuple[str, dict, list[tuple[str, str, int | None]], set[str]]] = []
 
     for m in models:
-        if uploaded_models >= batch_size:
+        if len(tasks) >= batch_size:
             break
-
         slug = (m.get("slug") or m.get("id") or "").strip()
         if not slug:
             continue
-
-        # Use the full object already embedded in models.json; fetch per-model JSON only if incomplete
         detail = m
         if not detail.get("files"):
             try:
                 detail = fetch_json(f"{API_BASE}/models/{slug}.json")
             except Exception as e:
-                print(f"ERROR [{slug}]: failed to fetch metadata: {e}")
+                print(f"ERROR [{slug}]: failed to fetch metadata: {e}", flush=True)
                 failed_slugs.append(slug)
                 continue
-
         downloads = collect_expected_downloads(slug, detail)
         has_full_glb = any(
             not repo_path.startswith(f"models/{slug}/rigged/") and repo_path.lower().endswith(".glb")
             for repo_path, _, _ in downloads
         )
         if not has_full_glb:
-            print(f"ERROR [{slug}]: no full GLB URL found in metadata.")
+            print(f"ERROR [{slug}]: no full GLB URL found in metadata.", flush=True)
             failed_slugs.append(slug)
             continue
-
         meta_repo_path = f"models/{slug}/metadata.json"
         all_expected_paths = {meta_repo_path} | {repo_path for repo_path, _, _ in downloads}
         missing_paths = all_expected_paths - existing
         if not missing_paths:
             skipped_models += 1
             continue
-
-        stage = WORK_DIR / slug
-        shutil.rmtree(stage, ignore_errors=True)
-        stage.mkdir(parents=True, exist_ok=True)
-        model_ops: list[CommitOperationAdd] = []
-        model_bytes = 0
-
-        try:
-            if meta_repo_path in missing_paths:
-                meta_local = stage / "metadata.json"
-                meta_local.write_text(json.dumps(detail, indent=2, ensure_ascii=False), encoding="utf-8")
-                model_ops.append(CommitOperationAdd(path_in_repo=meta_repo_path, path_or_fileobj=str(meta_local)))
-
-            for repo_path, url, expected_bytes in downloads:
-                if repo_path not in missing_paths:
-                    continue
-                rel = repo_path.removeprefix(f"models/{slug}/")
-                local_file = stage / rel
-                size = download(url, local_file, expected_bytes=expected_bytes, timeout=180)
-                model_bytes += size
-                model_ops.append(CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(local_file)))
-
-            pending_ops.extend(model_ops)
-            pending_slugs.append(slug)
-            pending_dirs.append(stage)
-            uploaded_models += 1
-            total_files_queued += len(model_ops)
-            total_bytes_downloaded += model_bytes
-            rigged_note = " (incl. rigged)" if isinstance(detail.get("rigged"), dict) else ""
-            print(
-                f"[{uploaded_models}/{batch_size}] Staged {slug}{rigged_note}: "
-                f"{len(model_ops)} file(s), {model_bytes / (1024 * 1024):.2f} MB"
-            )
-
-            if len(pending_slugs) >= commit_chunk_size:
-                flush_batch(api, hf_repo, pending_ops, pending_slugs, pending_dirs, existing)
-
-        except Exception as e:
-            print(f"ERROR [{slug}]: {e} — skipping upload so it will retry next run.")
-            shutil.rmtree(stage, ignore_errors=True)
-            failed_slugs.append(slug)
-
-    flush_batch(api, hf_repo, pending_ops, pending_slugs, pending_dirs, existing)
+        tasks.append((slug, detail, downloads, missing_paths))
 
     print(
-        f"Done. Uploaded {uploaded_models} model(s) ({total_files_queued} file(s), "
-        f"{total_bytes_downloaded / (1024 * 1024):.2f} MB), "
+        f"Skipped {skipped_models} already-complete model(s); downloading {len(tasks)} model(s)...",
+        flush=True,
+    )
+
+    uploaded_models = 0
+    total_files_queued = 0
+    total_bytes_downloaded = 0
+    pending_ops: list[CommitOperationAdd] = []
+    pending_slugs: list[str] = []
+    pending_dirs: list[Path] = []
+    pending_bytes = 0
+
+    if tasks:
+        # Process in windows of commit_chunk_size so disk usage stays bounded
+        for start in range(0, len(tasks), commit_chunk_size):
+            window = tasks[start:start + commit_chunk_size]
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(stage_one_model, task) for task in window]
+                for fut in as_completed(futures):
+                    slug, stage, model_ops, model_bytes, rigged_note, err = fut.result()
+                    if err:
+                        print(f"ERROR [{slug}]: {err} — skipping upload so it will retry next run.", flush=True)
+                        failed_slugs.append(slug)
+                        continue
+                    pending_ops.extend(model_ops)
+                    pending_slugs.append(slug)
+                    pending_dirs.append(stage)
+                    pending_bytes += model_bytes
+                    uploaded_models += 1
+                    total_files_queued += len(model_ops)
+                    total_bytes_downloaded += model_bytes
+                    if uploaded_models <= 10 or uploaded_models % 10 == 0 or uploaded_models == len(tasks):
+                        print(
+                            f"[{uploaded_models}/{len(tasks)}] Staged {slug}{rigged_note}: "
+                            f"{len(model_ops)} file(s), {model_bytes / (1024 * 1024):.2f} MB",
+                            flush=True,
+                        )
+                    if len(pending_slugs) >= commit_chunk_size or pending_bytes >= commit_max_bytes:
+                        flush_batch(api, hf_repo, pending_ops, pending_slugs, pending_dirs, pending_bytes, existing)
+                        pending_bytes = 0
+
+            flush_batch(api, hf_repo, pending_ops, pending_slugs, pending_dirs, pending_bytes, existing)
+            pending_bytes = 0
+
+    elapsed_total = time.time() - t_start
+    print(
+        f"Done in {elapsed_total:.1f}s. Uploaded {uploaded_models} model(s) "
+        f"({total_files_queued} file(s), {total_bytes_downloaded / (1024 * 1024):.2f} MB), "
         f"skipped {skipped_models} already-complete model(s), "
-        f"failed {len(failed_slugs)} model(s)."
+        f"failed {len(failed_slugs)} model(s).",
+        flush=True,
     )
     if failed_slugs:
-        print(f"Failed slugs: {', '.join(failed_slugs)}")
+        print(f"Failed slugs: {', '.join(failed_slugs)}", flush=True)
         return 1
     return 0
 
